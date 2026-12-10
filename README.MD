@@ -1,155 +1,159 @@
 # laravel-rabbitmq-worker
-## Library to facilitate the use of rabbitmq within php based on the [php-amqplib](https://github.com/php-amqplib/php-amqplib) library.
 
-##
-# Installing
+Pacote Laravel para publicar e consumir mensagens do RabbitMQ sobre o [php-amqplib](https://github.com/php-amqplib/php-amqplib). Entrega:
 
-```
+- `RabbitMQService`: publisher/consumer de baixo nível (incluindo RPC);
+- `QueueConsumerAbstract`: base para criar workers como commands Artisan;
+- **Filas por prioridade** (`high` / `default` / `low`) com roteamento por `message_type`, DLQ automática e publicação em filas de outros sistemas;
+- `rabbitmq:run`: sobe vários workers em paralelo;
+- `rabbitmq:priority-publish`: publica mensagens de teste pela linha de comando.
+
+## Sumário
+
+- [Compatibilidade](#compatibilidade)
+- [Instalação](#instalação)
+- [Configuração](#configuração)
+- [Publicando mensagens](#publicando-mensagens)
+- [Consumindo mensagens](#consumindo-mensagens)
+- [Argumentos de fila (TTL, DLQ, quorum)](#argumentos-de-fila-ttl-dlq-quorum)
+- [RPC](#rpc)
+- [Filas por prioridade](#filas-por-prioridade)
+- [Rodando os workers](#rodando-os-workers)
+- [Testes](#testes)
+
+## Compatibilidade
+
+| Laravel          | PHP       |
+|------------------|-----------|
+| 6.x – 8.x        | 7.4 – 8.x |
+| 9.x, 10.x        | 8.0 – 8.x |
+| 11.x             | 8.2+      |
+| 12.x             | 8.2+      |
+| 13.x             | 8.3+      |
+
+O pacote exige `php: ^7.4|^8.0` e `illuminate/support|console: ^6.0 … ^13.0`; o piso de PHP de cada versão do Laravel vem das próprias dependências `illuminate/*`. Requer `php-amqplib/php-amqplib ^3.6`.
+
+## Instalação
+
+```bash
 composer require edipoelwes/laravel-rabbitmq-worker
 ```
 
-## How to configure in Laravel
-#### Run the publisher to generate configuration file
-When you run the publisher command, it automatically creates a configuration file named `laravel-rabbitmq-worker.php` within the `config` directory of your Laravel application.
+O service provider (`CommandServiceProvider`) é registrado por auto-discovery. Publique o arquivo de configuração:
 
 ```bash
 php artisan vendor:publish --provider="Edipoelwes\LaravelRabbitmqWorker\CommandServiceProvider"
 ```
 
-## Clear settings cache
+Isso cria `config/laravel-rabbitmq-worker.php`.
 
-Before configuring the RabbitMQ connection settings according to your environment, it's essential to clear the Laravel configuration cache to ensure that any changes take effect properly.
+## Configuração
 
-```bash
-php artisan config:cache
+### Conexão (`.env`)
+
+```dotenv
+RABBITMQ_HOST=localhost
+RABBITMQ_PORT=5672
+RABBITMQ_LOGIN=guest
+RABBITMQ_PASSWORD=guest
+RABBITMQ_VHOST=/
 ```
 
-Then just configure according to your environment.
+Há também `RABBITMQ_HEARTBEAT` (30), `RABBITMQ_CONNECTION_TIMEOUT` (3.0), `RABBITMQ_READ_WRITE_TIMEOUT` (3.0), `RABBITMQ_KEEPALIVE`, `RABBITMQ_LOCALE`, `RABBITMQ_LOGIN_METHOD` etc. — veja `config/laravel-rabbitmq-worker.php`.
+
+Se você usa `config:cache`, rode `php artisan config:cache` de novo depois de alterar o `.env` ou o config.
+
+### Outras chaves
+
+| Chave | Env | Padrão | Para que serve |
+|---|---|---|---|
+| `command_prefix` | `RABBITMQ_COMMAND_PREFIX` | `rabbitmq` | Prefixo dos commands de prioridade (`<prefix>_priority_high` …) |
+| `quorum.initial_group_size` | `RABBITMQ_QUORUM_INITIAL_GROUP_SIZE` | `3` | Réplicas iniciais das filas quorum (`0` não envia o argumento) |
+| `priority.*` | — | ver abaixo | Filas por prioridade, DLQ, remotes e rotas |
+
+> **Atenção:** o `mergeConfigFrom` do Laravel é raso. Se você sobrescrever a chave `priority` no seu config publicado, defina o bloco **inteiro** (`queues`, `dead_letter`, `remotes`, `routes`).
+
+## Publicando mensagens
+
+### `QueueProducer` (recomendado)
+
+Resolva pelo container (ele recebe `QueueBuilder` e `PriorityQueueTopology` por injeção):
 
 ```php
+use Edipoelwes\LaravelRabbitmqWorker\Infrastructure\Queue\Rabbitmq\QueueProducer;
 
-<?php
+$producer = app(QueueProducer::class);
 
-return [
-    'connections' => [
-        'host' => env('RABBITMQ_HOST', 'localhost'),
-        'port' => env('RABBITMQ_PORT', 5672),
-        'user' => env('RABBITMQ_LOGIN', 'guest'),
-        'password' => env('RABBITMQ_PASSWORD', 'guest'),
-        'vhost' => env('RABBITMQ_VHOST', '/'),
-    ]
-];
+// Uma mensagem (o payload é serializado com json_encode)
+$producer->produce('minha_fila', ['id' => 123]);
+
+// Várias mensagens em lote
+$producer->produceBatch('minha_fila', [['id' => 1], ['id' => 2]]);
+
+// Com headers AMQP (application_headers) — metadados da mensagem
+$producer->produceWithHeaders('minha_fila', ['id' => 123], ['tenant' => 'acme']);
+$producer->produceBatchWithHeaders('minha_fila', $payloads, ['tenant' => 'acme']);
 ```
 
-## Usage examples
+O último parâmetro de todos os métodos (`$arguments`) é opcional e define os **argumentos da fila** (TTL, DLQ…). Eles precisam ser idênticos aos usados pelo consumer, senão o broker responde `PRECONDITION_FAILED`.
 
-### Creating a simple publisher
+> **Headers ≠ arguments.** `headers` descrevem a *mensagem* (`message_type`, tenant, trace…). `arguments` configuram a *fila* (`x-message-ttl`, DLQ, quorum…). Não misture.
+
+Para publicar por prioridade, veja [Filas por prioridade](#filas-por-prioridade).
+
+### `RabbitMQService` (baixo nível)
+
 ```php
-
-<?php
-
 use Edipoelwes\LaravelRabbitmqWorker\Services\RabbitMQ\RabbitMQService;
 
-$rabbitMQService = new RabbitMQService(
-    'queue',       // Queue
-    'route-key',   // Routing key
-    '',            // Exchange
-    '',            // Exchange Type
-    '',            // Consumer Tag
-    false,         // Passive
-    true,          // Durable
-    false,         // Exclusive
-    false          // Auto delete
+$service = new RabbitMQService(
+    'queue',       // fila
+    'route-key',   // routing key
+    '',            // exchange ('' = default)
+    '',            // tipo do exchange
+    '',            // consumer tag
+    false,         // passive
+    true,          // durable
+    false,         // exclusive
+    false,         // auto delete
+    []             // arguments (opcional)
 );
 
-// Prepare response payload
-$payload = "your message";
+$service->publish('texto da mensagem');
+$service->publishWithHeaders(json_encode(['id' => 1]), ['message_type' => 'meu_tipo']);
+$service->publishBatch([['id' => 1], ['id' => 2]]);
+$service->publishBatchWithHeaders([['id' => 1]], ['message_type' => 'meu_tipo']);
 
-$rabbitMQService->publish($payload);
-$rabbitMQService->destruct(); // Clean up resources
+$service->destruct(); // sempre feche a conexão
 ```
 
-### Publishing with message headers
+As filas são declaradas como `quorum` por padrão (`x-queue-type: quorum`). Falhas de publicação são logadas com `Log::error` (não lançam exceção).
 
-Use message headers when your consumer routing depends on AMQP `application_headers`. This is separate from queue declaration arguments.
+### `QueueBuilder`
+
+Monta um `RabbitMQService` de forma fluente:
 
 ```php
-<?php
+use Edipoelwes\LaravelRabbitmqWorker\Infrastructure\Queue\Rabbitmq\QueueBuilder;
 
-use Edipoelwes\LaravelRabbitmqWorker\Services\RabbitMQ\RabbitMQService;
+$queue = (new QueueBuilder())
+    ->setQueueName('queue')
+    ->setRouteKey('route-key')
+    ->setIsDurable(true)
+    ->setArguments(['x-message-ttl' => ['I', 15000]])
+    ->getQueue();
 
-$rabbitMQService = new RabbitMQService(
-    'dasa_priority_low',
-    'dasa_priority_low'
-);
-
-$rabbitMQService->publishWithHeaders(
-    json_encode(['fiad_id' => 123]),
-    ['message_type' => 'dasa_update_pbzpa']
-);
-
-$rabbitMQService->destruct();
+$queue->publish('olá');
+$queue->destruct();
 ```
 
-### Publishing a batch with message headers
+Setters disponíveis: `setQueueName`, `setRouteKey`, `setExchange`, `setExchangeType`, `setConsumerTag`, `setIsPassive`, `setIsDurable`, `setIsExclusive`, `setShouldAutoDelete`, `setArguments`.
 
-```php
-<?php
+## Consumindo mensagens
 
-use Edipoelwes\LaravelRabbitmqWorker\Services\RabbitMQ\RabbitMQService;
+### Opção 1 — Estender `QueueConsumerAbstract` (recomendado)
 
-$rabbitMQService = new RabbitMQService(
-    'dasa_priority_low',
-    'dasa_priority_low'
-);
-
-$rabbitMQService->publishBatchWithHeaders(
-    [
-        ['fiad_id' => 1],
-        ['fiad_id' => 2],
-    ],
-    ['message_type' => 'dasa_update_pbzpa']
-);
-
-$rabbitMQService->destruct();
-```
-
-### Creating a consumer
-
-```php
-
-<?php
-
-use Edipoelwes\LaravelRabbitmqWorker\Services\RabbitMQ\RabbitMQService;
-
-$rabbitMQService = new RabbitMQService(
-    'queue',       // Queue
-    'route-key',   // Routing key
-    '',            // Exchange
-    '',            // Exchange Type
-    '',            // Consumer Tag
-    false,         // Passive
-    true,          // Durable
-    false,         // Exclusive
-    false,         // Auto delete
-    []             // Custom arguments (optional)
-);
-
-$callback = function ($msg) {
-    //  $msg->body
-    // your code here
-    
-    $msg->ack();
-}
-
-$rabbitMQService->consume($callback);
-$rabbitMQService->destruct(); // Clean up resources
-
-```
-
-### Creating a Consumer Using QueueConsumerAbstract
-
-#### You can create a consumer by extending the `QueueConsumerAbstract` class. This approach allows you to handle messages in a structured way. Below is an example of how to implement a command that consumes messages from a RabbitMQ queue:
+O worker é um command Artisan comum:
 
 ```php
 <?php
@@ -159,7 +163,7 @@ namespace App\Console\Commands;
 use Edipoelwes\LaravelRabbitmqWorker\Infrastructure\Queue\Rabbitmq\QueueConsumerAbstract;
 use Illuminate\Support\Facades\Log;
 
-class RabbitmqTesting extends QueueConsumerAbstract
+class ConsumeHello extends QueueConsumerAbstract
 {
     protected $signature = 'hello-command';
 
@@ -167,358 +171,138 @@ class RabbitmqTesting extends QueueConsumerAbstract
 
     protected string $routeKey = 'hello';
 
-    protected string $consumerTag = 'rabbitmq-command-testing';
-
-    // Optional: override $arguments to set custom queue configuration (TTL, DLQ, delivery limit, etc.)
-    // See "Custom Queue Arguments" section for examples.
-
-    /**
-     * @throws \Exception
-     */
-    public function process($message): void
-    {
-        Log::info('start handling');
-        Log::info($message->body);
-        $message->ack();
-        Log::info('finish handling');
-    }
-}
-
-```
-
-
-### Creating a consumer into laravel command
-```php
-
-<?php
-
-namespace App\Console\Commands;
-
-use Edipoelwes\LaravelRabbitmqWorker\Services\RabbitMQ\RabbitMQService;
-use Illuminate\Console\Command;
-
-class Consume extends Command
-{
-    /**
-     * The name and signature of the console command.
-     *
-     * @var string
-     */
-    protected $signature = 'your-command';
-
-    /**
-     * The console command description.
-     *
-     * @var string
-     */
-    protected $description = 'Command description';
-
-    /**
-     * Create a new command instance.
-     *
-     * @return void
-     */
-    public function __construct()
-    {
-        parent::__construct();
-    }
-
-    /**
-     * Execute the console command.
-     *
-     * @return int
-     */
-    public function handle()
-    {
-        $rabbitMQService = new RabbitMQService(
-            'queue',     // Queue
-            'route-key', // Routing key
-            '',          // Exchange
-            '',          // Exchange Type
-            '',          // Consumer Tag
-            false,       // Passive
-            true,        // Durable
-            false,       // Exclusive
-            false,       // Auto delete
-            []           // Custom arguments (optional)
-        );
-
-        $callback = function ($msg) {
-            //  $msg->body
-            // your code here
-            
-            $msg->ack();
-        }
-        
-        $rabbitMQService->consume($callback);
-        $rabbitMQService->destruct(); // Clean up resources
-    }
-}
-
-```
-
-### Custom Queue Arguments
-
-You can pass custom RabbitMQ queue arguments to the consumer via the `$arguments` parameter in `RabbitMQService` or through `QueueBuilder::setArguments()`. This is useful for features like message TTL, dead-letter exchanges, delivery limits, and more.
-
-Each argument follows the AMQP type notation: `'argument-name' => ['type', value]`, where the type is `'S'` for string and `'I'` for integer.
-
-> **`setArguments()` replaces** the arguments array entirely — what you pass is exactly what reaches the broker (merged with the base default `x-queue-type: quorum` in the constructor). To override the default, include `x-queue-type` in your own arguments.
-
-### Quorum replication (`x-quorum-initial-group-size`)
-
-Whenever the final queue type is `quorum`, the lib also sends
-`x-quorum-initial-group-size` so the queue is born replicated across the
-expected number of cluster nodes. The value comes from
-`config('laravel-rabbitmq-worker.quorum.initial_group_size')`:
-
-```
-RABBITMQ_QUORUM_INITIAL_GROUP_SIZE=3   # default: 3 (set 0 to omit the argument)
-```
-
-Notes:
-
-- The argument only takes effect **when the queue is created**. Queues that
-  already exist on the broker keep their current members — grow them with
-  `rabbitmq-queues grow <node> all` or delete/redeclare the queue.
-- With 3 replicas a quorum queue tolerates 1 node down (majority of 2); a
-  queue created with a single member becomes unavailable whenever its node
-  goes down.
-- Passing `x-quorum-initial-group-size` explicitly in your own arguments takes
-  precedence over the config value.
-
-Using `QueueConsumerAbstract`, override the `$arguments` property in your subclass:
-
-```php
-<?php
-
-namespace App\Console\Commands;
-
-use Edipoelwes\LaravelRabbitmqWorker\Infrastructure\Queue\Rabbitmq\QueueConsumerAbstract;
-
-class RabbitmqTesting extends QueueConsumerAbstract
-{
-    protected $signature = 'hello-command';
-
-    protected string $queueName = 'hello';
-
-    protected string $routeKey = 'hello';
-
-    protected string $consumerTag = 'rabbitmq-command-testing';
-
-    protected array $arguments = [
-        'x-message-ttl'             => ['I', 15000],                    // TTL in ms (integer)
-        'x-dead-letter-exchange'    => ['S', ''],                       // dead-letter exchange (string)
-        'x-dead-letter-routing-key' => ['S', 'your-queue-name.dlq'],    // DLQ routing key (string)
-        'x-delivery-limit'          => ['I', 3],                        // retry 3x, on 4th goes to DLQ
-    ];
+    protected string $consumerTag = 'hello-worker';
 
     public function process($message): void
     {
-        // your code here
+        $data = json_decode($message->body, true);
+
+        Log::info('recebido', $data);
+
         $message->ack();
     }
 }
 ```
 
-Using `RabbitMQService` directly:
+Registre o command normalmente (no Laravel 11+ ele é descoberto em `app/Console/Commands`) e rode:
+
+```bash
+php artisan hello-command
+```
+
+Propriedades que você pode sobrescrever: `$queueName`, `$routeKey`, `$exchange`, `$exchangeType`, `$consumerTag`, `$isPassive`, `$isDurable`, `$isExclusive`, `$shouldAutoDelete`, `$arguments`.
+
+Dentro de `process()` **você decide o destino da mensagem**:
+
+| Chamada | Efeito |
+|---|---|
+| `$message->ack()` | Concluída, sai da fila |
+| `$message->nack(true)` | Reentrega na mesma fila (falha transitória) |
+| `$message->reject(false)` | Não reentrega; vai para a DLQ se houver |
+
+O worker consome com `prefetch = 1` (uma mensagem por vez).
+
+**DLQ automática.** Se `$arguments` tiver `x-dead-letter-exchange = ''` e `x-dead-letter-routing-key`, a lib cria essa fila de destino antes do consumo (declarar a fila principal com `x-dead-letter-*` *não* cria a DLQ, e sem ela o broker descarta as mensagens em silêncio). Para desligar, use `protected bool $ensureDeadLetterFromArguments = false;`. Se a DLQ não for quorum, sobrescreva `$deadLetterQueueArguments`.
+
+### Opção 2 — Callback com `RabbitMQService`
 
 ```php
-<?php
+$service = new RabbitMQService('queue', 'route-key');
 
-use Edipoelwes\LaravelRabbitmqWorker\Services\RabbitMQ\RabbitMQService;
-
-$rabbitMQService = new RabbitMQService(
-    'queue',
-    'route-key',
-    '',
-    '',
-    '',
-    false,
-    true,
-    false,
-    false,
-    [
-        'x-message-ttl'             => ['I', 15000],                    // TTL in ms (integer)
-        'x-dead-letter-exchange'    => ['S', ''],                       // dead-letter exchange (string)
-        'x-dead-letter-routing-key' => ['S', 'your-queue-name.dlq'],    // DLQ routing key (string)
-        'x-delivery-limit'          => ['I', 3],                        // retry 3x, on 4th goes to DLQ
-    ]
-);
-
-$rabbitMQService->consume(function ($msg) {
-    // your code here
+$service->consume(function ($msg) {
+    // $msg->body
     $msg->ack();
 });
 
-$rabbitMQService->destruct();
+$service->destruct();
 ```
 
-Using `QueueBuilder`:
+`consume($callback, $timeout = null)` bloqueia indefinidamente; com `$timeout` (segundos) ele espera esse tempo por mensagem.
+
+## Argumentos de fila (TTL, DLQ, quorum)
+
+Cada argumento usa a notação AMQP `'nome' => ['tipo', valor]`, com `'S'` para string e `'I'` para inteiro.
 
 ```php
-<?php
-
-use Edipoelwes\LaravelRabbitmqWorker\Infrastructure\Queue\Rabbitmq\QueueBuilder;
-
-$queue = (new QueueBuilder())
-    ->setQueueName('queue')
-    ->setRouteKey('route-key')
-    ->setIsDurable(true)
-    ->setArguments([
-        'x-message-ttl'             => ['I', 15000],
-        'x-dead-letter-exchange'    => ['S', ''],
-        'x-dead-letter-routing-key' => ['S', 'your-queue-name.dlq'],
-        'x-delivery-limit'          => ['I', 3],
-    ])
-    ->getQueue();
-
-$queue->consume(function ($msg) {
-    // your code here
-    $msg->ack();
-});
-
-$queue->destruct();
+protected array $arguments = [
+    'x-message-ttl'             => ['I', 15000],              // TTL em ms
+    'x-dead-letter-exchange'    => ['S', ''],                 // DLX (exchange default)
+    'x-dead-letter-routing-key' => ['S', 'hello.dlq'],        // fila da DLQ
+    'x-delivery-limit'          => ['I', 3],                  // 3 reentregas; na 4ª vai para a DLQ
+];
 ```
 
-Using `QueueProducer`:
+Funciona do mesmo jeito em `RabbitMQService` (10º parâmetro), `QueueBuilder::setArguments()` e `QueueProducer::produce*($queue, $payload, $arguments)`.
 
-```php
-<?php
+- Os argumentos que você passa são **mesclados** com o padrão `x-queue-type: quorum` no construtor do `RabbitMQService`. Para outro tipo, informe o seu `x-queue-type`.
+- Em `QueueBuilder::setArguments()` o array é **substituído** (não mesclado) — o que você passa é o que vai ao `RabbitMQService`.
 
-use Edipoelwes\LaravelRabbitmqWorker\Infrastructure\Queue\Rabbitmq\QueueProducer;
+### Replicação de filas quorum
 
-// Inject QueueProducer via constructor or resolve from container
-$queueProducer->produce('your-queue-name', $payload, [
-    'x-message-ttl'             => ['I', 15000],
-    'x-dead-letter-exchange'    => ['S', ''],
-    'x-dead-letter-routing-key' => ['S', 'your-queue-name.dlq'],
-    'x-delivery-limit'          => ['I', 3],
-]);
+Sempre que a fila final é `quorum`, a lib envia `x-quorum-initial-group-size` com o valor de `quorum.initial_group_size` (padrão `3`):
 
-// Batch publish
-$queueProducer->produceBatch('your-queue-name', $messages, [
-    'x-message-ttl'             => ['I', 15000],
-    'x-dead-letter-exchange'    => ['S', ''],
-    'x-dead-letter-routing-key' => ['S', 'your-queue-name.dlq'],
-    'x-delivery-limit'          => ['I', 3],
-]);
-
-// Publish with AMQP application headers
-$queueProducer->produceWithHeaders(
-    'dasa_priority_low',
-    ['fiad_id' => 123],
-    ['message_type' => 'dasa_update_pbzpa']
-);
-
-// Batch publish with AMQP application headers
-$queueProducer->produceBatchWithHeaders(
-    'dasa_priority_low',
-    [
-        ['fiad_id' => 1],
-        ['fiad_id' => 2],
-    ],
-    ['message_type' => 'dasa_update_pbzpa']
-);
+```dotenv
+RABBITMQ_QUORUM_INITIAL_GROUP_SIZE=3   # 0 = não enviar o argumento
 ```
 
-> **Note:** The `$arguments` parameter in `QueueProducer` is optional. When provided, they must match the arguments used by the consumer to avoid `PRECONDITION_FAILED` errors.
->
-> `arguments` configure the queue itself (`x-message-ttl`, DLQ, quorum, etc.). `headers` configure the message being published (`message_type`, tenant, trace metadata, etc.). They solve different problems and should not be mixed.
+- Só vale **na criação** da fila. Filas já existentes mantêm os membros atuais — aumente com `rabbitmq-queues grow <nó> all` ou recrie a fila.
+- Com 3 réplicas a fila tolera 1 nó fora; com 1 réplica ela some quando o nó cai.
+- Um `x-quorum-initial-group-size` passado explicitamente nos seus `arguments` tem precedência sobre o config.
 
-# Remote procedure call (RPC)
-## Configuration for RPC
-For publishing and consuming with RPC, please ensure that the RabbitMQ class is configured with 'durable = false' and 'auto_delete = true' settings.
+## RPC
 
+Para RPC use `durable = false` e `auto_delete = true`.
 
-When setting up Remote Procedure Call (RPC) functionality, it's crucial to configure RabbitMQ appropriately to ensure seamless communication. For optimal performance and resource management, it's recommended to adjust the RabbitMQ settings with 'durable = false' and 'auto_delete = true'.
+**Servidor (consumer):**
 
-### Creating a Consumer for RPC
 ```php
-<?php
+use PhpAmqpLib\Message\AMQPMessage;
 
-use Edipoelwes\LaravelRabbitmqWorker\Services\RabbitMQ\RabbitMQService;
+$service = new RabbitMQService('rpc_queue', 'rpc_queue', '', '', 'rpc_queue', false, false, false, true);
 
-$rabbitMQService = new RabbitMQService(
-    'rpc_queue',       // Queue
-    'rpc_queue',       // Routing key
-    '',                // Exchange
-    '',                // Exchange Type
-    'rpc_queue',       // Consumer Tag
-    false,             // Passive
-    false,             // Durable
-    false,             // Exclusive
-    true               // Auto delete
-);
-
-// Define RPC Consumer Callback
-$rabbitMQService->consume(function ($req) {
-    
-    // Your code here
-    
-    // Prepare response payload
-    $payload = "your message";
-
-    // Publish response to the specified channel and correlation ID
-    $msg = new AMQPMessage(
-        $payload,
-        array('correlation_id' => $req->get('correlation_id'))
+$service->consume(function ($req) {
+    $response = new AMQPMessage(
+        'resposta',
+        ['correlation_id' => $req->get('correlation_id')]
     );
 
-    $req->getChannel()->basic_publish(
-        $msg,
-        '',
-        $req->get('reply_to')
-    );
-
-    $req->ack(); // Acknowledge message processing
+    $req->getChannel()->basic_publish($response, '', $req->get('reply_to'));
+    $req->ack();
 });
 
-$rabbitMQService->destruct(); // Clean up resources
-
+$service->destruct();
 ```
 
-### Creating a Publisher for RPC
+**Cliente (publisher):**
 
 ```php
+$service = new RabbitMQService('rpc_queue', 'rpc_queue', '', '', 'rpc_queue', false, false, false, true);
 
-<?php
+$response = $service->publishRpc('pergunta', 15); // timeout em segundos (padrão 15)
+// $response é o corpo da resposta, ou null se estourou o timeout
 
-// Configure RabbitMQ for RPC Publisher
-$rabbitMQService = new RabbitMQService(
-    'rpc_queue',       // Queue
-    'rpc_queue',       // Routing key
-    '',                // Exchange
-    '',                // Exchange Type
-    'rpc_queue',       // Consumer Tag
-    false,             // Passive
-    false,             // Durable
-    false,             // Exclusive
-    true               // Auto delete
-);
-
-// Prepare response payload
-$payload = "your message";
-
-$response = $rabbitMQService->publishRpc($payload);
-
-// your code here
-
-$rabbitMQService->destruct(); // Clean up resources
+$service->destruct();
 ```
 
-## Priority queues (high/default/low)
+## Filas por prioridade
 
-Em vez de uma fila dedicada por ação, consolide o consumo em 3 filas físicas por
-prioridade. Cada mensagem carrega o header AMQP `message_type`, e o
-`PriorityMessageRouter` resolve o consumer da aplicação em
-`config('laravel-rabbitmq-worker.priority.routes')`.
+Em vez de uma fila por ação, o app usa **3 filas físicas** (`high`, `default`, `low`). Cada mensagem leva o header AMQP `message_type`, e o `PriorityMessageRouter` entrega a mensagem ao consumer mapeado em `priority.routes`. Cada fila ganha uma DLQ irmã (`<fila>.dlq`).
 
-### 1. Configure prefixo, filas e rotas (config publicado da aplicação)
+```
+produceRouted('meu_tipo', $payload)
+        │  (prioridade vem de priority.routes.meu_tipo.priority)
+        ▼
+ meuapp_priority_low  ──(header message_type)──►  PriorityMessageRouter ──► MeuConsumer::process()
+        │ reject(false) / estouro de x-delivery-limit
+        ▼
+ meuapp_priority_low.dlq
+```
+
+### 1. Configure
+
+No `config/laravel-rabbitmq-worker.php` (lembre: defina o bloco `priority` completo):
 
 ```php
-// config/laravel-rabbitmq-worker.php
-// ATENÇÃO: o mergeConfigFrom é raso — defina o bloco `priority` completo.
 'command_prefix' => env('RABBITMQ_COMMAND_PREFIX', 'meuapp'),
 
 'priority' => [
@@ -527,50 +311,80 @@ prioridade. Cada mensagem carrega o header AMQP `message_type`, e o
         'default' => env('RABBITMQ_PRIORITY_QUEUE_DEFAULT', 'meuapp_priority_default'),
         'low'     => env('RABBITMQ_PRIORITY_QUEUE_LOW', 'meuapp_priority_low'),
     ],
+
     'dead_letter' => [
-        'enabled' => env('RABBITMQ_PRIORITY_DLQ_ENABLED', true),
-        'suffix' => env('RABBITMQ_PRIORITY_DLQ_SUFFIX', '.dlq'),
+        'enabled'        => env('RABBITMQ_PRIORITY_DLQ_ENABLED', true),
+        'suffix'         => env('RABBITMQ_PRIORITY_DLQ_SUFFIX', '.dlq'),
         'delivery_limit' => (int) env('RABBITMQ_PRIORITY_DELIVERY_LIMIT', 3),
-        'queue_type' => env('RABBITMQ_PRIORITY_DLQ_QUEUE_TYPE', 'quorum'),
-        'priorities' => [
-            'high' => [],
-            'default' => [],
-            'low' => [],
-        ],
+        'queue_type'     => env('RABBITMQ_PRIORITY_DLQ_QUEUE_TYPE', 'quorum'),
+        'priorities'     => ['high' => [], 'default' => [], 'low' => []],
     ],
+
+    'remotes' => [],
+
     'routes' => [
-        'meu_message_type' => [
-            'priority' => 'default',
-            'consumer' => \App\Consumers\MeuConsumer::class, // classe com process($message)
+        'meu_tipo' => [
+            'priority' => 'default',                       // high | default | low
+            'consumer' => \App\Consumers\MeuConsumer::class,
         ],
     ],
 ],
 ```
 
-E no `.env`:
-
-```
+```dotenv
 RABBITMQ_COMMAND_PREFIX=meuapp
 ```
 
-### 2. Os workers de fila já vêm prontos na lib
+### 2. Crie o consumer da ação
 
-A lib registra nativamente 3 commands Artisan de consumo — um por prioridade —
-usando `PriorityQueueConsumerAbstract` internamente. O nome final de cada
-command respeita o `command_prefix` configurado:
+Implemente `PriorityConsumerInterface`. A classe é resolvida pelo container (aceita injeção de dependência):
 
-- `<command_prefix>_priority_high`
-- `<command_prefix>_priority_default`
-- `<command_prefix>_priority_low`
+```php
+namespace App\Consumers;
 
-Com `RABBITMQ_COMMAND_PREFIX=meuapp`, isso vira `meuapp_priority_high`,
-`meuapp_priority_default` e `meuapp_priority_low` — nomes que você usa
-diretamente em `RABBITMQ_LARAVEL_WORKERS` / `php artisan rabbitmq:run`. Não é
-necessário criar nenhuma subclasse na aplicação para isso.
+use Edipoelwes\LaravelRabbitmqWorker\Infrastructure\Queue\Rabbitmq\PriorityConsumerInterface;
 
-Se precisar de um worker com nome fora desse padrão (caso raro), ainda é
-possível estender `PriorityQueueConsumerAbstract` diretamente e definir
-`$signature` manualmente:
+class MeuConsumer implements PriorityConsumerInterface
+{
+    public function process($message): void
+    {
+        $data = json_decode($message->body, true);
+
+        // regra de negócio — o consumer decide ack/nack/reject
+        $message->ack();
+    }
+}
+```
+
+### 3. Publique
+
+```php
+use Edipoelwes\LaravelRabbitmqWorker\Infrastructure\Queue\Rabbitmq\QueueProducer;
+
+// Recomendado: a prioridade é inferida de priority.routes.<message_type>.priority
+app(QueueProducer::class)->produceRouted('meu_tipo', ['id' => 123]);
+app(QueueProducer::class)->produceRoutedBatch('meu_tipo', $payloads);
+
+// Override explícito da prioridade (decidida em tempo de execução)
+app(QueueProducer::class)->producePriority('low', 'meu_tipo', ['id' => 123]);
+app(QueueProducer::class)->producePriorityBatch('low', 'meu_tipo', $payloads);
+```
+
+`produceRouted*` lançam `InvalidArgumentException` se o `message_type` não estiver em `priority.routes` (ou a rota não tiver `priority`): é melhor falhar rápido do que publicar em `default` sem querer. `producePriority(null, …)` cai em `default`.
+
+Os argumentos da fila (DLQ, delivery limit) são aplicados na publicação pela mesma `PriorityQueueTopology` que o consumer usa, evitando `PRECONDITION_FAILED`.
+
+### 4. Rode os workers
+
+A lib registra **três commands** de consumo, nomeados com o `command_prefix`:
+
+```bash
+php artisan meuapp_priority_high
+php artisan meuapp_priority_default
+php artisan meuapp_priority_low
+```
+
+Cada um declara a fila principal com os argumentos de DLQ, garante que a `.dlq` exista e consome via `PriorityMessageRouter`. Não precisa criar nenhuma subclasse. Se quiser um nome fora do padrão:
 
 ```php
 use Edipoelwes\LaravelRabbitmqWorker\Infrastructure\Queue\Rabbitmq\PriorityQueueConsumerAbstract;
@@ -582,69 +396,59 @@ class PriorityDefaultCommand extends PriorityQueueConsumerAbstract
 }
 ```
 
-### 3. Crie o consumer da ação (PriorityConsumerInterface)
+Mensagens sem o header `message_type`, com tipo não mapeado, ou cujo consumer não tem `process()` são rejeitadas com `reject(false)` e logadas — a fila nunca trava. Exceções lançadas pelo roteamento também viram `reject(false)`.
 
-```php
-use Edipoelwes\LaravelRabbitmqWorker\Infrastructure\Queue\Rabbitmq\PriorityConsumerInterface;
+> Workers são processos de longa duração: **reinicie-os** depois de alterar `priority.routes` ou o config.
 
-class MeuConsumer implements PriorityConsumerInterface
-{
-    public function process($message): void
-    {
-        $data = json_decode($message->body, true);
-        // regra de negócio; o consumer decide ack/nack/reject
-        $message->ack();
-    }
-}
+### 5. DLQ por fila de prioridade
+
+Com `dead_letter.enabled = true`, a fila principal é declarada com:
+
+```
+x-dead-letter-exchange     = ''
+x-dead-letter-routing-key  = '<fila>.dlq'
+x-delivery-limit           = dead_letter.delivery_limit   (padrão 3)
 ```
 
-### 4. Publique com o header de roteamento
+No `process()`:
 
-Forma recomendada — a prioridade é inferida automaticamente de
-`priority.routes.<message_type>.priority`, então você não repete
-`'high'|'default'|'low'` no código da aplicação:
+- `ack()` — concluída.
+- `reject(false)` — vai direto para a `.dlq` (erro irrecuperável: payload inválido etc.).
+- `nack(true)` — reentrega na mesma fila (falha transitória). Ao passar de `x-delivery-limit`, **o próprio RabbitMQ** manda para a `.dlq` — não é preciso contar tentativas no código. Isso evita o loop infinito de uma mensagem "envenenada" travando a fila.
 
-```php
-use Edipoelwes\LaravelRabbitmqWorker\Infrastructure\Queue\Rabbitmq\QueueProducer;
-
-app(QueueProducer::class)->produceRouted('meu_message_type', ['id' => 123]);
-app(QueueProducer::class)->produceRoutedBatch('meu_message_type', $payloads);
-```
-
-`produceRouted()`/`produceRoutedBatch()` lançam `InvalidArgumentException` se
-`meu_message_type` não estiver mapeado em `priority.routes` (ou a rota não
-definir `priority`) — isso é intencional: preferimos falhar rápido a publicar
-silenciosamente em `default`.
-
-`producePriority()`/`producePriorityBatch()` continuam existindo e funcionando
-exatamente como antes — use-as quando precisar de um **override explícito** da
-prioridade (ex.: um job que decide a prioridade em tempo de execução, fora do
-que está mapeado em `priority.routes`):
+Personalização por prioridade (chaves ausentes caem para o valor global):
 
 ```php
-app(QueueProducer::class)->producePriority('low', 'meu_message_type', ['id' => 123]);
-app(QueueProducer::class)->producePriorityBatch('low', 'meu_message_type', $payloads);
+'dead_letter' => [
+    'enabled' => true,
+    'suffix' => '.dlq',
+    'delivery_limit' => 3,
+    'queue_type' => 'quorum',          // tipo da fila .dlq
+    'priorities' => [
+        'high'    => [],
+        'default' => ['delivery_limit' => 5],
+        'low'     => ['enabled' => false],   // sem DLQ só para low
+    ],
+],
 ```
 
-### 4.1. Publicando no namespace de outro sistema (`remotes`)
+> Retry com atraso (fila `.retry` + `x-message-ttl`) é outro mecanismo e **não** faz parte da lib. A DLQ aqui só impede que mensagens esgotadas ou irrecuperáveis travem a fila principal.
 
-Quando dois sistemas compartilham o mesmo broker e cada um é dono das suas
-filas de prioridade (ex.: `dasa_priority_*` consumidas pelo DASA e
-`eco-utm_priority_*` consumidas pelo Eco UTM), o produtor publica nas filas do
-**outro** sistema declarando a topologia dele em `priority.remotes`:
+### 6. Publicando no namespace de outro sistema (`remotes`)
+
+Quando dois sistemas compartilham o broker e cada um é dono das suas filas de prioridade (ex.: `dasa_priority_*` consumidas pelo DASA), o produtor publica nas filas do **outro** sistema declarando a topologia dele em `priority.remotes`:
 
 ```php
 'priority' => [
-    // topologia LOCAL: as filas que ESTE app consome
+    // LOCAL: filas que ESTE app consome
     'queues' => [
         'high' => 'eco-utm_priority_high',
         'default' => 'eco-utm_priority_default',
         'low' => 'eco-utm_priority_low',
     ],
 
-    // topologias REMOTAS: filas de outros sistemas, só para publicação.
-    // queues e dead_letter DEVEM espelhar a config do sistema remoto,
-    // senão o queue_declare do produtor gera PRECONDITION_FAILED.
+    // REMOTAS: só publicação. `queues` e `dead_letter` DEVEM espelhar a config
+    // do sistema dono, senão o queue_declare gera PRECONDITION_FAILED.
     'remotes' => [
         'dasa' => [
             'queues' => [
@@ -665,106 +469,74 @@ filas de prioridade (ex.: `dasa_priority_*` consumidas pelo DASA e
         // outbound: publica na fila do DASA; sem 'consumer' (quem processa é o DASA)
         'eco-utm_flight-requests' => ['priority' => 'high', 'remote' => 'dasa'],
 
-        // inbound/interno: fila local, com consumer deste app
+        // interna: fila local, com consumer deste app
         'minha_rotina_interna' => ['priority' => 'low', 'consumer' => MinhaRotina::class],
     ],
 ],
 ```
 
-`produceRouted()`/`produceRoutedBatch()` inferem o `remote` da rota — o código
-da aplicação não muda. Para override explícito, `producePriority()` e
-`producePriorityBatch()` aceitam o namespace como quinto parâmetro:
-
 ```php
-app(QueueProducer::class)->produceRouted('eco-utm_flight-requests', ['id' => 123]); // vai para dasa_priority_high
-app(QueueProducer::class)->producePriority('high', 'meu_message_type', $payload, [], 'dasa');
+// O remote é inferido da rota — vai para dasa_priority_high
+app(QueueProducer::class)->produceRouted('eco-utm_flight-requests', ['id' => 123]);
+
+// Override explícito: o namespace é o 5º parâmetro
+app(QueueProducer::class)->producePriority('high', 'meu_tipo', $payload, [], 'dasa');
 ```
 
-O **consumo é sempre local**: os commands `<prefix>_priority_*` só consomem
-`priority.queues`, e a criação/consumo das DLQs de um namespace remoto é
-responsabilidade do sistema dono das filas. Uma rota com `remote` aponta para
-um nome inexistente em `priority.remotes`? `InvalidArgumentException` — falha
-rápido em vez de publicar na fila errada.
+O **consumo é sempre local**: os commands `<prefix>_priority_*` só consomem `priority.queues`, e a criação das DLQs do namespace remoto é responsabilidade do sistema dono. Uma rota com `remote` inexistente em `priority.remotes` lança `InvalidArgumentException`.
 
-### 5. Teste manual
-
-`rabbitmq:priority-publish` usa a mesma inferência por padrão. Passe
-`--priority` só quando quiser sobrescrever a rota (ou testar um `message_type`
-ainda não mapeado):
+### 7. Teste manual
 
 ```bash
-php artisan rabbitmq:priority-publish meu_message_type --payload='{"id":123}'
-php artisan rabbitmq:priority-publish meu_message_type --priority=low --count=5
+# prioridade e remote inferidos de priority.routes
+php artisan rabbitmq:priority-publish meu_tipo --payload='{"id":123}'
+
+# override explícito + lote de 5 mensagens
+php artisan rabbitmq:priority-publish meu_tipo --priority=low --count=5
+
+# override do namespace remoto
+php artisan rabbitmq:priority-publish meu_tipo --priority=high --remote=dasa
 ```
 
-Mensagens sem header `message_type` ou com tipo não mapeado são rejeitadas sem
-requeue (`reject(false)`) e logadas — a fila nunca trava por mensagem
-desconhecida. Lembre-se: workers são processos de longa duração; após alterar
-`priority.routes`, reinicie os workers.
+| Opção | Descrição |
+|---|---|
+| `message_type` | Header `message_type` (argumento obrigatório) |
+| `--payload=` | Corpo JSON (objeto). Padrão `{"ping_id":1}` |
+| `--count=` | Quantidade; `> 1` usa publicação em lote |
+| `--priority=` | `high`/`default`/`low`; sem ela é inferida da rota |
+| `--remote=` | Namespace de `priority.remotes`; sem ele é inferido da rota |
 
-### 6. DLQ por fila de prioridade (evita loop infinito)
+Se o `message_type` não estiver mapeado, o command exige `--priority` e pede confirmação.
 
-Cada fila física de prioridade (`priority_high`, `priority_default`,
-`priority_low`) ganha automaticamente uma DLQ irmã (`<fila>.dlq` por padrão).
-A DLQ é por **fila de prioridade**, não por `message_type` — isso mantém o
-modelo simples (3 filas + 3 DLQs) mesmo que o app tenha dezenas de rotas em
-`priority.routes`.
+## Rodando os workers
 
-Isso é resolvido de forma centralizada por `PriorityQueueTopology` e usado
-tanto por `PriorityQueueConsumerAbstract` (declara a fila principal com os
-argumentos de DLQ e garante que a `.dlq` exista) quanto por
-`QueueProducer::producePriority()`/`producePriorityBatch()` — e por extensão
-`produceRouted()`/`produceRoutedBatch()`, que delegam para elas — aplicando os
-mesmos argumentos ao publicar, evitando `PRECONDITION_FAILED` por divergência
-de argumentos entre quem publica e quem consome.
+`rabbitmq:run` inicia vários workers (cada um um `php artisan <worker>` em subprocesso), repassa a saída deles com o prefixo `[worker]` e avisa quando algum para:
 
-Com `dead_letter.enabled` (padrão `true`), a fila principal é declarada com:
-
-```
-x-dead-letter-exchange     = ''
-x-dead-letter-routing-key  = '<fila>.dlq'
-x-delivery-limit           = dead_letter.delivery_limit (padrão 3)
+```bash
+php artisan rabbitmq:run meuapp_priority_high,meuapp_priority_default,meuapp_priority_low,hello-command
 ```
 
-Fluxo resultante dentro do `process($message)` do seu consumer:
+Ele **não reinicia** workers que caem — em produção rode sob um supervisor (Supervisor, systemd, Kubernetes) que reinicie o `rabbitmq:run` (ou cada worker individualmente):
 
-- `$message->ack()` — mensagem concluída, some da fila.
-- `$message->reject(false)` — Rabbit manda direto para a `.dlq`, sem
-  reentrega. Use quando o erro é claramente não recuperável (payload
-  inválido, `message_type` desconhecido).
-- `$message->nack(true)` — Rabbit reentrega a mensagem na mesma fila. Use
-  para falhas transitórias (timeout, serviço externo fora do ar). A cada
-  reentrega o contador de tentativas da fila quorum sobe; ao ultrapassar
-  `x-delivery-limit`, o **próprio Rabbit** manda a mensagem para a `.dlq`
-  automaticamente — não é preciso contar tentativas manualmente no código do
-  consumer.
-
-Isso é o que evita o loop infinito de `nack(true)`: sem `x-delivery-limit`, uma
-mensagem "envenenada" fica sendo reentregue para sempre e trava o
-processamento das mensagens atrás dela na fila; com o limite configurado, ela
-sai do caminho principal após N tentativas e vai para a `.dlq`, onde pode ser
-inspecionada/reprocessada manualmente sem impactar a fila principal.
-
-Para desabilitar (não recomendado em produção) ou customizar por prioridade:
-
-```php
-'dead_letter' => [
-    'enabled' => true,
-    'suffix' => '.dlq',
-    'delivery_limit' => 3,
-    'queue_type' => 'quorum', // tipo da fila .dlq em si
-    'priorities' => [
-        'high' => [],                        // usa os valores globais acima
-        'default' => ['delivery_limit' => 5], // sobrescreve só o delivery_limit
-        'low' => ['enabled' => false],        // desliga DLQ só para low
-    ],
-],
+```ini
+[program:rabbitmq-workers]
+command=php /var/www/artisan rabbitmq:run meuapp_priority_high,meuapp_priority_default,meuapp_priority_low
+autostart=true
+autorestart=true
+stopwaitsecs=30
 ```
 
-> **Retry com atraso (TTL) é outro mecanismo, separado da DLQ.** O padrão
-> `.retry` usado hoje no Eco UTM (ex.: `UpdateFlightCommand`, fila `.retry`
-> com `x-message-ttl` para reentregar depois de um tempo) resolve um problema
-> diferente — espaçar retentativas no tempo — e **não** faz parte desta
-> entrega. A DLQ aqui só garante que mensagens esgotadas ou irrecuperáveis
-> não travem a fila principal; um mecanismo de retry com TTL genérico pode
-> ser adicionado depois como uma segunda etapa, sem alterar o que já existe.
+## Testes
+
+A suíte usa [Orchestra Testbench](https://packages.tools/testbench) e **não precisa de um broker RabbitMQ** (os pontos que abririam conexão são mockados).
+
+```bash
+composer install
+composer test        # ou vendor/bin/phpunit
+```
+
+Cobre: topologia de prioridade/DLQ/remotes, roteamento de mensagens, `QueueProducer`, argumentos quorum, `QueueBuilder`, registro dos commands pelo provider e o `rabbitmq:priority-publish`.
+
+## Licença
+
+MIT. Veja [LICENSE.md](LICENSE.md).
