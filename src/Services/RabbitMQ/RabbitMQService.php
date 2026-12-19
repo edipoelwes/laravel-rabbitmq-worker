@@ -4,11 +4,14 @@ namespace Edipoelwes\LaravelRabbitmqWorker\Services\RabbitMQ;
 
 use Illuminate\Support\Facades\Log;
 use PhpAmqpLib\Message\AMQPMessage;
+use PhpAmqpLib\Exception\AMQPRuntimeException;
 use PhpAmqpLib\Exception\AMQPTimeoutException;
 use PhpAmqpLib\Wire\AMQPTable;
 
 class RabbitMQService extends RabbitMQ
 {
+    private $confirmsEnabled = false;
+
     public function __construct($queue, $routingKey, $exchange = '', $exchangeType = '', $consumerTag = null, $passive = false, $durable = true, $exclusive = false, $autoDelete = false, array $arguments = [])
     {
         parent::__construct($queue, $routingKey, $exchange, $exchangeType, $consumerTag, $passive, $durable, $exclusive, $autoDelete, $arguments);
@@ -24,10 +27,14 @@ class RabbitMQService extends RabbitMQ
         $this->queue_declare();
 
         try {
+            $this->enablePublisherConfirms();
+
             $msg = new AMQPMessage($message, $this->buildMessageProperties($headers));
             $this->channel->basic_publish($msg, $this->exchange, $this->routingKey);
+
+            $this->waitForPublisherConfirms();
         } catch (\Throwable $th) {
-            Log::error(__METHOD__ . ' ' . __LINE__,  ['context' => $th->getMessage()]);
+            $this->handlePublishFailure(__METHOD__, $th);
         }
     }
 
@@ -41,15 +48,67 @@ class RabbitMQService extends RabbitMQ
         $this->queue_declare();
 
         try {
+            $this->enablePublisherConfirms();
+
             foreach ($messages as $message) {
                 $msg = new AMQPMessage(json_encode($message), $this->buildMessageProperties($headers));
                 $this->channel->batch_basic_publish($msg, $this->exchange, $this->routingKey);
             }
 
             $this->channel->publish_batch();
+
+            $this->waitForPublisherConfirms();
         } catch (\Throwable $th) {
-            Log::error(__METHOD__.' '.__LINE__, ['context' => $th->getMessage()]);
+            $this->handlePublishFailure(__METHOD__, $th);
         }
+    }
+
+    /**
+     * Loga a falha de publicação e, por padrão, relança a exceção original para
+     * que o chamador não siga adiante (ex.: dar ack na mensagem original) como
+     * se a publicação tivesse dado certo. Para manter o comportamento antigo
+     * (apenas logar), defina RABBITMQ_THROW_ON_PUBLISH_FAILURE=false.
+     */
+    private function handlePublishFailure(string $method, \Throwable $th): void
+    {
+        Log::error($method, [
+            'context' => $th->getMessage(),
+            'queue' => $this->queue,
+            'exchange' => $this->exchange,
+            'routing_key' => $this->routingKey,
+        ]);
+
+        if (config('laravel-rabbitmq-worker.throw_on_publish_failure', true)) {
+            throw $th;
+        }
+    }
+
+    /**
+     * Ativa publisher confirms no canal (idempotente por canal) e faz o nack do
+     * broker virar exceção em vez de ser ignorado silenciosamente.
+     */
+    private function enablePublisherConfirms(): void
+    {
+        if ($this->confirmsEnabled || !config('laravel-rabbitmq-worker.publisher_confirms', true)) {
+            return;
+        }
+
+        $this->channel->set_nack_handler(function (AMQPMessage $message) {
+            throw new AMQPRuntimeException('Broker nack\'ed the published message (queue: ' . $this->queue . ').');
+        });
+        $this->channel->confirm_select();
+        $this->confirmsEnabled = true;
+    }
+
+    private function waitForPublisherConfirms(): void
+    {
+        if (!$this->confirmsEnabled) {
+            return;
+        }
+
+        $this->channel->wait_for_pending_acks(
+            (float) config('laravel-rabbitmq-worker.publisher_confirm_timeout', 5.0)
+        );
     }
 
     public function publishRpc(string $message, int $timeout = 15)

@@ -2,6 +2,9 @@
 
 namespace Edipoelwes\LaravelRabbitmqWorker\Infrastructure\Queue\Rabbitmq;
 
+use Edipoelwes\LaravelRabbitmqWorker\Services\RabbitMQ\RabbitMQService;
+use Illuminate\Support\Facades\Log;
+
 class QueueProducer
 {
 
@@ -29,8 +32,12 @@ class QueueProducer
             ->setRouteKey($queueName)
             ->setArguments($arguments)
             ->getQueue();
-        $rabbitmqConnector->publishWithHeaders($serializedPayload, $headers);
-        $rabbitmqConnector->destruct();
+
+        try {
+            $rabbitmqConnector->publishWithHeaders($serializedPayload, $headers);
+        } finally {
+            $this->closeQuietly($rabbitmqConnector);
+        }
     }
 
     public function produceBatch(string $queueName, array $payload, array $arguments = []): void
@@ -44,8 +51,12 @@ class QueueProducer
             ->setRouteKey($queueName)
             ->setArguments($arguments)
             ->getQueue();
-        $rabbitmqConnector->publishBatchWithHeaders($payloads, $headers);
-        $rabbitmqConnector->destruct();
+
+        try {
+            $rabbitmqConnector->publishBatchWithHeaders($payloads, $headers);
+        } finally {
+            $this->closeQuietly($rabbitmqConnector);
+        }
     }
 
     /**
@@ -133,6 +144,19 @@ class QueueProducer
             $arguments,
             $this->topology->remoteForMessageType($messageType)
         );
+    }
+
+    /**
+     * Fecha canal/conexão sem mascarar a exceção de publicação original
+     * (destruct pode falhar quando o canal já caiu).
+     */
+    private function closeQuietly(RabbitMQService $connector): void
+    {
+        try {
+            $connector->destruct();
+        } catch (\Throwable $th) {
+            Log::warning(__METHOD__, ['context' => $th->getMessage()]);
+        }
     }
 
     private function priorityArguments(string $priority, array $arguments, ?string $remote = null): array

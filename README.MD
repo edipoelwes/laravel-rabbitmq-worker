@@ -127,7 +127,7 @@ $service->publishBatchWithHeaders([['id' => 1]], ['message_type' => 'meu_tipo'])
 $service->destruct(); // sempre feche a conexão
 ```
 
-As filas são declaradas como `quorum` por padrão (`x-queue-type: quorum`). Falhas de publicação são logadas com `Log::error` (não lançam exceção).
+As filas são declaradas como `quorum` por padrão (`x-queue-type: quorum`). Falhas de publicação (nack do broker, timeout de confirmação, canal/conexão caída) são logadas com `Log::error` **e a exceção original é relançada** — o chamador (ex.: consumer que republica e depois dá `ack`) não deve seguir adiante. `QueueProducer` fecha a conexão em `finally`. O publish usa *publisher confirms* (`RABBITMQ_PUBLISHER_CONFIRMS`, timeout `RABBITMQ_PUBLISHER_CONFIRM_TIMEOUT`=5s). Para o comportamento legado (só logar), use `RABBITMQ_THROW_ON_PUBLISH_FAILURE=false`.
 
 ### `QueueBuilder`
 

@@ -29,6 +29,17 @@ return [
     ],
 
     /*
+     * Falha de publicação: por padrão a exceção é relançada (após Log::error)
+     * para que o chamador não dê ack/commit achando que publicou. Use false
+     * para o comportamento legado (apenas logar e seguir).
+     * publisher_confirms ativa confirm_select e aguarda o ack do broker
+     * (nack/timeout/canal caído viram exceção); timeout em segundos.
+     */
+    'throw_on_publish_failure' => (bool) env('RABBITMQ_THROW_ON_PUBLISH_FAILURE', true),
+    'publisher_confirms' => (bool) env('RABBITMQ_PUBLISHER_CONFIRMS', true),
+    'publisher_confirm_timeout' => (float) env('RABBITMQ_PUBLISHER_CONFIRM_TIMEOUT', 5.0),
+
+    /*
      * Réplicas iniciais das filas quorum (x-quorum-initial-group-size).
      * Define em quantos nós do cluster a fila nasce replicada. O argumento só
      * tem efeito no momento da criação da fila: filas que já existem no broker
